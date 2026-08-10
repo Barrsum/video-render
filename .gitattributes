@@ -1,0 +1,6 @@
+# These scripts run on Linux runners. A CRLF .sh fails with the famously
+# unhelpful "$'\r': command not found", so pin them regardless of who commits.
+* text=auto
+*.sh   text eol=lf
+*.yml  text eol=lf
+*.md   text eol=lf

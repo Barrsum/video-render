@@ -1,0 +1,177 @@
+name: Daily Horoscope Render
+
+# Every input arrives from the operator's machine via the REST API. Nothing here
+# knows anything about the pipeline: the render scripts, the assets, the data and
+# the credentials all come down from the private Azure share at runtime.
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Job folder on the share, e.g. August_10_2026"
+        required: true
+      only:
+        description: "Optional filter: 'Marathi' or 'Marathi/Aries'. Blank = the whole manifest."
+        required: false
+        default: ""
+      stitch:
+        description: "Stitch each language's master after rendering (true/false)"
+        required: false
+        default: "true"
+      upload:
+        description: "Publish the masters to YouTube (true/false). Keep false until a master has been reviewed."
+        required: false
+        default: "false"
+      artifact:
+        description: "Attach each master to the run as a downloadable artifact (true/false)"
+        required: false
+        default: "true"
+
+env:
+  STORAGE: bdnewsstf74efd27
+  SHARE: daily-render
+  JOB: ${{ github.event.inputs.job_id }}
+
+jobs:
+  # ------------------------------------------------------------------
+  # 1. Read the manifest the operator staged and fan it into a matrix.
+  # ------------------------------------------------------------------
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+      languages: ${{ steps.gen.outputs.languages }}
+      count: ${{ steps.gen.outputs.count }}
+    steps:
+      - name: Fetch manifest
+        # --dest must be an existing DIRECTORY. Some az builds resolve a
+        # file-looking --dest to "<dest>/<basename>"; "." is unambiguous.
+        run: |
+          az storage file download --account-name "$STORAGE" \
+            --sas-token "${{ secrets.AZURE_SAS }}" -s "$SHARE" \
+            -p "$JOB/manifest.json" --dest . -o none
+          cat manifest.json
+
+      - id: gen
+        env:
+          ONLY: ${{ github.event.inputs.only }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          m = json.load(open('manifest.json'))
+          items, langs = m['items'], m['languages']
+          only = os.environ.get('ONLY', '').strip()
+          if only:
+              items = [i for i in items if i == only or i.startswith(only + '/')]
+              langs = sorted({i.split('/')[0] for i in items})
+          if not items:
+              raise SystemExit(f"No items matched filter {only!r}")
+          matrix = {"include": [{"item": i, "safe": i.replace('/', '-')} for i in items]}
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write("matrix=" + json.dumps(matrix) + "\n")
+              f.write("languages=" + json.dumps({"include": [{"lang": l} for l in langs]}) + "\n")
+              f.write(f"count={len(items)}\n")
+          print(f"{len(items)} clips queued across {len(langs)} language(s)")
+          for i in items: print("  -", i)
+          PY
+
+  # ------------------------------------------------------------------
+  # 2. One clip per runner. No max-parallel: GitHub already queues past the
+  #    account's concurrency limit and drains the tail as slots free up.
+  # ------------------------------------------------------------------
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350          # generous on purpose; well under the 360 hard cap
+    strategy:
+      fail-fast: false            # one bad clip must never kill the batch
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install renderer
+        # Mirrors the Modal image exactly, so the clips are byte-for-byte the
+        # same job as today. Chromium is needed because the renderer screenshots
+        # its on-screen text; the Indic fonts come from Google Fonts at runtime,
+        # which is why no system font packages are required.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q "moviepy==1.0.3" playwright imageio-ffmpeg tqdm pillow \
+                         google-api-python-client google-auth-oauthlib google-auth-httplib2
+          python -m playwright install chromium
+          python -m playwright install-deps chromium
+
+      - name: Render ${{ matrix.item }}
+        env:
+          AZURE_SAS: ${{ secrets.AZURE_SAS }}
+        run: bash process.sh "${{ matrix.item }}" "$JOB"
+
+      - name: Save logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-${{ matrix.safe }}
+          path: work/output/Daily_Reports/**/videos_16_9/*.mp4
+          retention-days: 3
+          if-no-files-found: ignore
+
+  # ------------------------------------------------------------------
+  # 3. The fan-in. One runner per language pulls that language's clips back,
+  #    concatenates the master and publishes it.
+  # ------------------------------------------------------------------
+  stitch:
+    needs: [plan, render]
+    if: ${{ github.event.inputs.stitch == 'true' && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.languages) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stitcher
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q imageio-ffmpeg google-api-python-client \
+                         google-auth-oauthlib google-auth-httplib2
+
+      - name: Stitch and publish ${{ matrix.lang }}
+        env:
+          AZURE_SAS: ${{ secrets.AZURE_SAS }}
+          DO_UPLOAD: ${{ github.event.inputs.upload }}
+        run: bash stitch.sh "${{ matrix.lang }}" "$JOB"
+
+      # Review copy. A full master runs to ~1 GB and Actions artifact storage is
+      # a hard account quota (unlike minutes, which are unlimited on a public
+      # repo), so this is kept short-lived. The same file is always on the Azure
+      # share under <JOB>/outputs/<Language>/ if the artifact has expired.
+      - name: Attach master for review
+        if: ${{ github.event.inputs.artifact == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: master-${{ matrix.lang }}-${{ github.event.inputs.job_id }}
+          path: work/output/Daily_Reports/*/*_Master_16_9.mp4
+          retention-days: 2
+          compression-level: 0      # already h264; recompressing wastes minutes
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  summary:
+    needs: [plan, render, stitch]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          {
+            echo "### Daily Horoscope Render — \`$JOB\`"
+            echo ""
+            echo "| Stage | Result |"
+            echo "|---|---|"
+            echo "| Clips queued | ${{ needs.plan.outputs.count }} |"
+            echo "| Render | **${{ needs.render.result }}** |"
+            echo "| Stitch + upload | **${{ needs.stitch.result }}** |"
+            echo ""
+            echo "Masters land on the share under \`$JOB/outputs/<Language>/\`."
+          } >> "$GITHUB_STEP_SUMMARY"
