@@ -149,6 +149,10 @@ jobs:
       # share under <JOB>/outputs/<Language>/ if the artifact has expired.
       - name: Attach master for review
         if: ${{ github.event.inputs.artifact == 'true' }}
+        # Never fatal. A master runs to ~2.5 GB and artifact storage is a hard
+        # account quota, so this step can legitimately fail - but the identical
+        # file is already safe on the Azure share by this point.
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: master-${{ matrix.lang }}-${{ github.event.inputs.job_id }}
