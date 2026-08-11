@@ -22,9 +22,9 @@ on:
         required: false
         default: "false"
       artifact:
-        description: "Attach each master to the run as a downloadable artifact (true/false)"
+        description: "Attach each master as a downloadable artifact (true/false). Off by default - 4 masters is ~10 GB/day against a hard storage quota."
         required: false
-        default: "true"
+        default: "false"
 
 env:
   STORAGE: bdnewsstf74efd27
