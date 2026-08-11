@@ -16,6 +16,17 @@ end() { echo "::endgroup::"; }
 fetch()     { az storage file download "${AZ[@]}" -p "$1" --dest "$2" -o none; }
 fetch_opt() { az storage file download "${AZ[@]}" -p "$1" --dest "$2" -o none 2>/dev/null || true; }
 
+# Azure Files has no mkdir -p, and `az storage file upload` will not create
+# parents. Create each level so we can upload a file straight from where it
+# already is, instead of copying multi-GB files around a 14 GB runner disk.
+azdir() {
+  local path="" seg
+  for seg in $(echo "$1" | tr '/' ' '); do
+    path="${path:+$path/}$seg"
+    az storage directory create "${AZ[@]}" -n "$path" -o none >/dev/null 2>&1 || true
+  done
+}
+
 ZODIACS=(Aries Taurus Gemini Cancer Leo Virgo Libra Scorpio Sagittarius Capricorn Aquarius Pisces)
 
 echo "=== STITCH $LANG_NAME   (job $JOB) ==="
@@ -89,10 +100,13 @@ end
 # YouTube failure never destroys work that took the whole matrix to produce.
 # ------------------------------------------------------------------------
 say "Pushing master to the share"
-mkdir -p outbox && cp "$MASTER" outbox/
-az storage file upload-batch --account-name "$STORAGE" --sas-token "$AZURE_SAS" \
-  --destination "$SHARE" --destination-path "$JOB/outputs/$LANG_NAME" --source outbox -o none
+# Uploaded in place. Copying it to an outbox/ first would put a second ~2.5 GB
+# on a runner that only has ~14 GB, on top of the 13 clips and the master.
+azdir "$JOB/outputs/$LANG_NAME"
+az storage file upload "${AZ[@]}" --source "$MASTER" \
+  -p "$JOB/outputs/$LANG_NAME/$(basename "$MASTER")" -o none
 echo "master is safe on the share regardless of what the upload does"
+df -h . | tail -1
 end
 
 UPLOAD_STATUS="skipped"

@@ -26,6 +26,16 @@ end() { echo "::endgroup::"; }
 fetch()     { az storage file download "${AZ[@]}" -p "$1" --dest "$2" -o none; }
 fetch_opt() { az storage file download "${AZ[@]}" -p "$1" --dest "$2" -o none 2>/dev/null || true; }
 
+# Azure Files has no mkdir -p, and `az storage file upload` will not create
+# parents - it fails with ParentNotFound. Create each level explicitly.
+azdir() {
+  local path="" seg
+  for seg in $(echo "$1" | tr '/' ' '); do
+    path="${path:+$path/}$seg"
+    az storage directory create "${AZ[@]}" -n "$path" -o none >/dev/null 2>&1 || true
+  done
+}
+
 echo "=== $LANG_NAME / $WHAT   (job $JOB) ==="
 START=$(date +%s)
 
@@ -111,10 +121,10 @@ ls -lh "$WORK/$CLIP"
 
 # ------------------------------------------------------- push the clip back
 say "Pushing clip to the share"
-mkdir -p outbox
-cp "$WORK/$CLIP" "outbox/$(basename "$CLIP")"
-az storage file upload-batch --account-name "$STORAGE" --sas-token "$AZURE_SAS" \
-  --destination "$SHARE" --destination-path "$JOB/clips/$LANG_NAME" --source outbox -o none
+# Uploaded in place - no second copy of a ~235 MB clip on the runner disk.
+azdir "$JOB/clips/$LANG_NAME"
+az storage file upload "${AZ[@]}" --source "$WORK/$CLIP" \
+  -p "$JOB/clips/$LANG_NAME/$(basename "$CLIP")" -o none
 end
 
 echo "=== done $ITEM in $(( ($(date +%s) - START) / 60 )) min ==="
